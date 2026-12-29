@@ -67,7 +67,7 @@ jobs:
 
       - name: Slack Notification
         uses: weseek/ghaction-slack-notification@master
-        if: failure()
+        if: failure() && github.repository_owner == 'growilabs'
         with:
           type: ${{ job.status }}
           job_name: '*Node CI for bin scripts - test (${{ matrix.node-version }})*'
