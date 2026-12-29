@@ -6,6 +6,7 @@ on:
 
 jobs:
   list:
+    if: github.repository_owner == 'growilabs'
 
     runs-on: ubuntu-latest
 

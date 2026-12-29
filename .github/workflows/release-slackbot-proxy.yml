@@ -9,7 +9,7 @@ on:
 jobs:
 
   build-and-push-image:
-    if: github.event.pull_request.merged == true
+    if: github.event.pull_request.merged == true && github.repository_owner == 'growilabs'
     runs-on: ubuntu-latest
     permissions:
       contents: write
