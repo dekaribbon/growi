@@ -44,6 +44,7 @@ permissions:
 
 jobs:
   i18n-sync-push:
+    if: github.repository_owner == 'growilabs'
     runs-on: ubuntu-latest
 
     steps:

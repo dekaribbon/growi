@@ -41,6 +41,7 @@ concurrency:
 
 jobs:
   determine-release:
+    if: github.repository_owner == 'growilabs'
     runs-on: ubuntu-latest
 
     outputs:
