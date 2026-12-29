@@ -32,6 +32,8 @@ export type FileUploadFormValues = {
 export type FileUploadSettingsData = FileUploadFormValues & {
   isFixedFileUploadByEnvVar: boolean;
   envFileUploadType?: string;
+  relayModeUseOnlyEnvVars: boolean;
+  awsUseOnlyEnvVars: boolean;
   // GCS env vars
   gcsUseOnlyEnvVars: boolean;
   envGcsApiKeyJsonPath?: string;

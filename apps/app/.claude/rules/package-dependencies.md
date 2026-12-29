@@ -16,7 +16,7 @@ ls apps/app/.next/node_modules/ | grep <package-name>
 ```
 
 - **Found** → `dependencies`
-- **Not found** → `devDependencies` (if runtime code) or `devDependencies` (if build/test only)
+- **Not found** → `devDependencies`
 
 **Step 2 — If unsure, check the import site:**
 
@@ -35,6 +35,16 @@ It skips HTML rendering for that component but Turbopack still externalises pack
 **`useEffect`-guarded `import()` does NOT guarantee devDependencies.**
 Bootstrap and i18next backends are loaded this way yet still appear in `.next/node_modules/` due to transitive imports.
 
+**A broken symlink for a package that is ALREADY in `dependencies` is NOT a classification bug.**
+The symlink name embeds pnpm's peer-resolution hash. `pnpm deploy --prod` re-resolves the
+production-only graph, so if a package's peer set/versions differ between the full install and
+the prod deploy (commonly an **optional** peer like `next`'s `@babel/core`, present in dev and
+re-resolved to a different patch in prod), it lands in a differently-hashed `.pnpm` dir and the
+build-time symlink dangles — even though the package is in the tarball. Do **not** add such a
+package to `ALLOWED_BROKEN` (it is SSR-dereferenced → `ERR_MODULE_NOT_FOUND` in prod). Instead
+pin the drifting peer in `pnpm-workspace.yaml` → `overrides:`. Full procedure: `fix-broken-next-symlinks`
+skill, Step 3c.
+
 ## Packages Confirmed as devDependencies (Verified)
 
 These were successfully removed from production artifact by eliminating their SSR import path:
@@ -43,22 +53,12 @@ These were successfully removed from production artifact by eliminating their SS
 |---|---|
 | `fslightbox-react` | Replaced static import with `import()` inside `useEffect` in `LightBox.tsx` |
 | `socket.io-client` | Replaced static import with `await import()` inside `useEffect` in `admin/states/socket-io.ts` |
-| `@emoji-mart/data` | Replaced runtime import with bundled static JSON (`emoji-native-lookup.json`) |
+| `@emoji-mart/data` | Replaced the runtime import with the small generated module from `@growi/emoji-mart-data` |
 
 ## Verifying the Production Artifact
 
-### Level 1 — Externalisation check (30–60 s, local, incremental)
-
-Just want to know if a package gets externalised by Turbopack?
-
-```bash
-turbo run build --filter @growi/app
-ls apps/app/.next/node_modules/ | grep <package-name>
-# Found → dependencies required
-# Not found → devDependencies is safe
-```
-
-Turbopack build is incremental via cache, so subsequent runs after the first are fast.
+For a quick local check, run Step 1 above (the Turbopack build is incremental, so
+repeat runs are fast).
 
 ### Level 2 — CI (`reusable-app-prod.yml`, authoritative)
 

@@ -3,6 +3,10 @@ import { useSetAtom } from 'jotai';
 import { useHydrateAtoms } from 'jotai/utils';
 
 import type { CommonEachProps, CommonInitialProps } from '~/pages/common-props';
+import {
+  aiEnabledAtom,
+  changeProposalEnabledAtom,
+} from '~/states/server-configurations';
 import { createAtomTuple } from '~/utils/jotai-utils';
 
 import { _atomsForHydration } from './global';
@@ -57,6 +61,11 @@ export const useHydrateGlobalInitialAtoms = (
           createAtomTuple(
             forcedColorSchemeAtom,
             commonInitialProps.forcedColorScheme,
+          ),
+          createAtomTuple(aiEnabledAtom, commonInitialProps.aiEnabled),
+          createAtomTuple(
+            changeProposalEnabledAtom,
+            commonInitialProps.changeProposalEnabled,
           ),
         ];
 

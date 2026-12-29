@@ -36,6 +36,10 @@ export const useActionMsgAndIconForModelNotification = (
       actionMsg = 'duplicated';
       actionIcon = 'file_copy';
       break;
+    case SupportedAction.ACTION_PAGE_DUPLICATE_INTERRUPTED:
+      actionMsg = 'duplicate was interrupted for';
+      actionIcon = 'error';
+      break;
     case SupportedAction.ACTION_PAGE_DELETE:
       actionMsg = 'deleted';
       actionIcon = 'delete';
@@ -67,6 +71,10 @@ export const useActionMsgAndIconForModelNotification = (
     case SupportedAction.ACTION_COMMENT_CREATE:
       actionMsg = 'commented on';
       actionIcon = 'comment';
+      break;
+    case SupportedAction.ACTION_COMMENT_MENTION:
+      actionMsg = 'mentioned on';
+      actionIcon = 'alternate_email';
       break;
     case SupportedAction.ACTION_USER_REGISTRATION_APPROVAL_REQUEST:
       actionMsg = 'requested registration approval';

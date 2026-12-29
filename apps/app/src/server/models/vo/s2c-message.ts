@@ -1,6 +1,10 @@
 import assert from 'node:assert';
 import type { IPage, IUser } from '@growi/core/dist/interfaces';
 import { isPopulated } from '@growi/core/dist/interfaces';
+import {
+  type IUserSerializedSecurely,
+  serializeUserSecurely,
+} from '@growi/core/dist/models/serializers';
 
 import { serializePageSecurely } from '../serializers/page-serializer';
 
@@ -12,16 +16,17 @@ export class S2cMessagePageUpdated {
 
   revisionId: string;
 
-  revisionBody: string;
-
   revisionUpdateAt: Date;
 
   revisionOrigin: string | undefined;
 
-  remoteLastUpdateUser?: IUser;
+  remoteLastUpdateUser?: IUserSerializedSecurely<IUser>;
 
   lastUpdateUsername?: string;
 
+  // NOTE: the revision body is deliberately NOT carried here. It is private page
+  // content and this VO is broadcast over socket.io / relayed between nodes;
+  // clients fetch the body on demand through the ACL-gated GET /revisions/:id.
   constructor(page: IPage, user?: IUser) {
     const serializedPage = serializePageSecurely(page);
 
@@ -31,12 +36,11 @@ export class S2cMessagePageUpdated {
 
     this.pageId = _id;
     this.revisionId = revision;
-    this.revisionBody = page.revision.body;
     this.revisionUpdateAt = updatedAt;
     this.revisionOrigin = page.revision.origin;
 
     if (user != null) {
-      this.remoteLastUpdateUser = user;
+      this.remoteLastUpdateUser = serializeUserSecurely(user);
       // TODO remove lastUpdateUsername and refactor parts that lastUpdateUsername is used
       this.lastUpdateUsername = user.name;
     }

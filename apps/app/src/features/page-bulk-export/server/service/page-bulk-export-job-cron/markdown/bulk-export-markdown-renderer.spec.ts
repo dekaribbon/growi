@@ -10,7 +10,7 @@ describe('BulkExportMarkdownRenderer', () => {
   let renderer: BulkExportMarkdownRenderer;
 
   beforeAll(() => {
-    renderer = createBulkExportMarkdownRenderer(__dirname);
+    renderer = createBulkExportMarkdownRenderer();
   });
 
   describe('GFM table rendering (Requirement 1.1)', () => {
@@ -278,6 +278,27 @@ describe('BulkExportMarkdownRenderer', () => {
       const md = `<object data="malicious.swf" type="application/x-shockwave-flash"></object>`;
       const html = await renderer.renderToHtml(md, CSS_HREF);
       expect(html).not.toContain('<object');
+    });
+  });
+
+  describe('embedding elements (Requirement 4.4)', () => {
+    it.each([
+      ['iframe', '<iframe src="../../secret.txt">fallback</iframe>'],
+      [
+        'video',
+        '<video src="http://internal.example/clip.mp4">fallback</video>',
+      ],
+    ])('drops <%s> and its contents although the web allowlist permits it', async (tag, md) => {
+      const html = await renderer.renderToHtml(
+        `before\n\n${md}\n\nafter`,
+        CSS_HREF,
+      );
+      expect(html).not.toContain(`<${tag}`);
+      expect(html).not.toContain('secret.txt');
+      expect(html).not.toContain('internal.example');
+      expect(html).not.toContain('fallback');
+      expect(html).toContain('before');
+      expect(html).toContain('after');
     });
   });
 

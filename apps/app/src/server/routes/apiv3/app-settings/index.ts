@@ -1,11 +1,18 @@
 import { ConfigSource, SCOPE } from '@growi/core/dist/interfaces';
 import { ErrorV3 } from '@growi/core/dist/models';
-import pathUtils from '@growi/core/dist/utils/path-utils';
+import * as pathUtils from '@growi/core/dist/utils/path-utils';
+import type { RequestHandler, Router } from 'express';
 import express from 'express';
 import { body } from 'express-validator';
 
-import * as nextI18nConfig from '^/config/next-i18next.config';
+// next-i18next.config.mjs has a single `export default` config object; `i18n` is
+// a property of it, not a named export. Use a default import and read `.i18n`.
+import nextI18nConfig from '^/config/next-i18next.config.mjs';
 
+import {
+  formatAllowedHostEntry,
+  parseAllowedHostEntry,
+} from '~/features/page-bulk-export/server/service/external-image';
 import { SupportedAction } from '~/interfaces/activity';
 import type { CrowiRequest } from '~/interfaces/crowi-request';
 import type Crowi from '~/server/crowi';
@@ -14,18 +21,83 @@ import adminRequiredFactory from '~/server/middlewares/admin-required';
 import loginRequiredFactory from '~/server/middlewares/login-required';
 import { configManager } from '~/server/service/config-manager';
 import { getTranslation } from '~/server/service/i18next';
-import { createSMTPClient } from '~/server/service/mail/smtp';
+import {
+  isRepairPageTreeRunning,
+  repairPageTree,
+} from '~/server/service/page/repair-page-tree';
 import loggerFactory from '~/utils/logger';
 
 import { generateAddActivityMiddleware } from '../../../middlewares/add-activity';
 import { apiV3FormValidator } from '../../../middlewares/apiv3-form-validator';
 import type { ApiV3Response } from '../interfaces/apiv3-response';
+import { setup as setupFileUploadSetting } from './file-upload-setting';
+import { getFileUploadSettingParams } from './file-upload-setting-params';
 
 const logger = loggerFactory('growi:routes:apiv3:app-settings');
 
 const { i18n } = nextI18nConfig;
 
 const router = express.Router();
+
+const MAX_EXTERNAL_IMAGE_ALLOWED_HOSTS = 500;
+const MAX_EXTERNAL_IMAGE_ALLOWED_HOST_LENGTH = 255;
+
+type NormalizeAllowedHostsResult =
+  | { readonly ok: true; readonly hosts: string[] }
+  | { readonly ok: false; readonly invalidEntries: string[] };
+
+const normalizeAllowedHosts = (
+  items: readonly string[],
+): NormalizeAllowedHostsResult => {
+  const hosts: string[] = [];
+  const invalidEntries: string[] = [];
+  for (const item of items) {
+    const result = parseAllowedHostEntry(item);
+    if (result.ok) {
+      hosts.push(formatAllowedHostEntry(result.entry));
+    } else {
+      invalidEntries.push(item);
+    }
+  }
+  return invalidEntries.length > 0
+    ? { ok: false, invalidEntries }
+    : { ok: true, hosts };
+};
+
+// A malformed env value loads as null, and a hand-edited value may not be a
+// string array; answer those as empty, as the export job does.
+const readAllowedHostsForResponse = (): string[] => {
+  const value: unknown = configManager.getConfig(
+    'app:bulkExportExternalImageAllowedHosts',
+  );
+  return Array.isArray(value) && value.every((v) => typeof v === 'string')
+    ? value
+    : [];
+};
+
+// Runs after addActivity and before the validators, so the refused attempt is
+// audited and no part of the body is checked or saved.
+const refuseAllowedHostsWhilePinnedByEnvVars: RequestHandler = (
+  req,
+  res: ApiV3Response,
+  next,
+) => {
+  if (
+    req.body.externalImageAllowedHosts !== undefined &&
+    configManager.getConfig(
+      'env:useOnlyEnvVars:app:bulkExportExternalImageAllowedHosts',
+    )
+  ) {
+    return res.apiv3Err(
+      new ErrorV3(
+        'The external image allowed hosts are pinned by environment variables and cannot be changed here',
+        'config_locked_by_env_vars',
+      ),
+      409,
+    );
+  }
+  return next();
+};
 
 /**
  * @swagger
@@ -36,6 +108,9 @@ const router = express.Router();
  *        description: AppSettingParams
  *        type: object
  *        properties:
+ *          awsUseOnlyEnvVars:
+ *            type: boolean
+ *            example: false
  *          azureReferenceFileWithRelayMode:
  *            type: boolean
  *            example: false
@@ -136,6 +211,17 @@ const router = express.Router();
  *            type: string
  *          useOnlyEnvVarForFileUploadType:
  *            type: boolean
+ *          useOnlyEnvVarsForRelayMode:
+ *            type: boolean
+ *          bulkExportExternalImageAllowedHosts:
+ *            type: array
+ *            description: hosts whose external images are embedded in PDF bulk exports
+ *            items:
+ *              type: string
+ *            example: ['images.example.com', '*.cdn.example.net']
+ *          useOnlyEnvVarsForBulkExportExternalImageAllowedHosts:
+ *            type: boolean
+ *            example: false
  *      AppSettingPutParams:
  *        description: AppSettingPutParams
  *        type: object
@@ -318,7 +404,7 @@ const router = express.Router();
  *            type: boolean
  *            description: is enable internal stream system for azure file request
  */
-module.exports = (crowi: Crowi) => {
+export const setup = (crowi: Crowi): Router => {
   const loginRequiredStrictly = loginRequiredFactory(crowi);
   const adminRequired = adminRequiredFactory(crowi);
   const addActivity = generateAddActivityMiddleware();
@@ -379,6 +465,12 @@ module.exports = (crowi: Crowi) => {
     pageBulkExportSettings: [
       body('isBulkExportPagesEnabled').isBoolean(),
       body('bulkExportDownloadExpirationSeconds').isInt(),
+      body('externalImageAllowedHosts')
+        .optional()
+        .isArray({ max: MAX_EXTERNAL_IMAGE_ALLOWED_HOSTS }),
+      body('externalImageAllowedHosts.*')
+        .isString()
+        .isLength({ max: MAX_EXTERNAL_IMAGE_ALLOWED_HOST_LENGTH }),
     ],
     maintenanceMode: [body('flag').isBoolean()],
   };
@@ -448,88 +540,7 @@ module.exports = (crowi: Crowi) => {
         oauth2RefreshToken: undefined,
         oauth2User: configManager.getConfig('mail:oauth2User'),
 
-        fileUploadType: configManager.getConfig('app:fileUploadType'),
-        envFileUploadType: configManager.getConfig(
-          'app:fileUploadType',
-          ConfigSource.env,
-        ),
-        useOnlyEnvVarForFileUploadType: configManager.getConfig(
-          'env:useOnlyEnvVars:app:fileUploadType',
-        ),
-
-        s3Region: configManager.getConfig('aws:s3Region'),
-        s3CustomEndpoint: configManager.getConfig('aws:s3CustomEndpoint'),
-        s3Bucket: configManager.getConfig('aws:s3Bucket'),
-        s3AccessKeyId: configManager.getConfig('aws:s3AccessKeyId'),
-        s3ReferenceFileWithRelayMode: configManager.getConfig(
-          'aws:referenceFileWithRelayMode',
-        ),
-
-        gcsUseOnlyEnvVars: configManager.getConfig('env:useOnlyEnvVars:gcs'),
-        gcsApiKeyJsonPath: configManager.getConfig('gcs:apiKeyJsonPath'),
-        gcsBucket: configManager.getConfig('gcs:bucket'),
-        gcsUploadNamespace: configManager.getConfig('gcs:uploadNamespace'),
-        gcsReferenceFileWithRelayMode: configManager.getConfig(
-          'gcs:referenceFileWithRelayMode',
-        ),
-
-        envGcsApiKeyJsonPath: configManager.getConfig(
-          'gcs:apiKeyJsonPath',
-          ConfigSource.env,
-        ),
-        envGcsBucket: configManager.getConfig('gcs:bucket', ConfigSource.env),
-        envGcsUploadNamespace: configManager.getConfig(
-          'gcs:uploadNamespace',
-          ConfigSource.env,
-        ),
-
-        azureUseOnlyEnvVars: configManager.getConfig(
-          'env:useOnlyEnvVars:azure',
-        ),
-        azureTenantId: configManager.getConfig(
-          'azure:tenantId',
-          ConfigSource.db,
-        ),
-        azureClientId: configManager.getConfig(
-          'azure:clientId',
-          ConfigSource.db,
-        ),
-        azureClientSecret: configManager.getConfig(
-          'azure:clientSecret',
-          ConfigSource.db,
-        ),
-        azureStorageAccountName: configManager.getConfig(
-          'azure:storageAccountName',
-          ConfigSource.db,
-        ),
-        azureStorageContainerName: configManager.getConfig(
-          'azure:storageContainerName',
-          ConfigSource.db,
-        ),
-        azureReferenceFileWithRelayMode: configManager.getConfig(
-          'azure:referenceFileWithRelayMode',
-        ),
-
-        envAzureTenantId: configManager.getConfig(
-          'azure:tenantId',
-          ConfigSource.env,
-        ),
-        envAzureClientId: configManager.getConfig(
-          'azure:clientId',
-          ConfigSource.env,
-        ),
-        envAzureClientSecret: configManager.getConfig(
-          'azure:clientSecret',
-          ConfigSource.env,
-        ),
-        envAzureStorageAccountName: configManager.getConfig(
-          'azure:storageAccountName',
-          ConfigSource.env,
-        ),
-        envAzureStorageContainerName: configManager.getConfig(
-          'azure:storageContainerName',
-          ConfigSource.env,
-        ),
+        ...getFileUploadSettingParams(),
 
         isMaintenanceMode: configManager.getConfig('app:isMaintenanceMode'),
 
@@ -542,6 +553,11 @@ module.exports = (crowi: Crowi) => {
         bulkExportDownloadExpirationSeconds: configManager.getConfig(
           'app:bulkExportDownloadExpirationSeconds',
         ),
+        bulkExportExternalImageAllowedHosts: readAllowedHostsForResponse(),
+        useOnlyEnvVarsForBulkExportExternalImageAllowedHosts:
+          configManager.getConfig(
+            'env:useOnlyEnvVars:app:bulkExportExternalImageAllowedHosts',
+          ),
       };
       return res.apiv3({ appSettingsParams });
     },
@@ -726,6 +742,10 @@ module.exports = (crowi: Crowi) => {
       throw Error('fromAddress is not setup');
     }
 
+    // Lazy: nodemailer must not load at server boot merely because this
+    // admin route module is statically registered (~/server/routes/apiv3/index.js
+    // -> app-settings/index.ts); only load it when a test email is actually sent.
+    const { createSMTPClient } = await import('~/server/service/mail/smtp');
     const smtpClient = createSMTPClient(configManager);
     if (smtpClient == null) {
       throw Error(
@@ -1035,7 +1055,7 @@ module.exports = (crowi: Crowi) => {
     },
   );
 
-  router.use('/file-upload-setting', require('./file-upload-setting')(crowi));
+  router.use('/file-upload-setting', setupFileUploadSetting(crowi));
 
   router.put(
     '/page-bulk-export-settings',
@@ -1043,17 +1063,34 @@ module.exports = (crowi: Crowi) => {
     loginRequiredStrictly,
     adminRequired,
     addActivity,
+    refuseAllowedHostsWhilePinnedByEnvVars,
     validator.pageBulkExportSettings,
     apiV3FormValidator,
     async (req, res) => {
-      const requestParams = {
+      const requestParams: Parameters<typeof configManager.updateConfigs>[0] = {
         'app:isBulkExportPagesEnabled': req.body.isBulkExportPagesEnabled,
         'app:bulkExportDownloadExpirationSeconds':
           req.body.bulkExportDownloadExpirationSeconds,
       };
 
       try {
-        await configManager.updateConfigs(requestParams, { skipPubsub: true });
+        const { externalImageAllowedHosts } = req.body;
+        if (externalImageAllowedHosts !== undefined) {
+          const normalized = normalizeAllowedHosts(externalImageAllowedHosts);
+          if (!normalized.ok) {
+            return res.apiv3Err(
+              new ErrorV3(
+                `Invalid entries in the external image allowed hosts: ${normalized.invalidEntries.join(', ')}`,
+                'invalid_external_image_allowed_hosts',
+              ),
+              400,
+            );
+          }
+          requestParams['app:bulkExportExternalImageAllowedHosts'] =
+            normalized.hosts;
+        }
+
+        await configManager.updateConfigs(requestParams);
         const responseParams = {
           isBulkExportPagesEnabled: configManager.getConfig(
             'app:isBulkExportPagesEnabled',
@@ -1061,6 +1098,7 @@ module.exports = (crowi: Crowi) => {
           bulkExportDownloadExpirationSeconds: configManager.getConfig(
             'app:bulkExportDownloadExpirationSeconds',
           ),
+          externalImageAllowedHosts: readAllowedHostsForResponse(),
         };
 
         const parameters = {
@@ -1076,6 +1114,78 @@ module.exports = (crowi: Crowi) => {
           new ErrorV3(msg, 'update-page-bulk-export-settings-failed'),
         );
       }
+    },
+  );
+
+  /**
+   * @swagger
+   *
+   *    /app-settings/repair-page-tree:
+   *      post:
+   *        tags: [AppSettings]
+   *        security:
+   *          - bearer: []
+   *          - accessTokenInQuery: []
+   *          - accessTokenHeaderAuth: []
+   *        summary: AccessToken supported.
+   *        description: >
+   *          Removes orphaned empty pages and recomputes descendantCount for every
+   *          page. Runs in the background; progress is written to the server log.
+   *        responses:
+   *          200:
+   *            description: Page tree repair has been started
+   *            content:
+   *              application/json:
+   *                schema:
+   *                  type: object
+   *                  properties:
+   *                    isStarted:
+   *                      type: boolean
+   *                      example: true
+   */
+  router.post(
+    '/repair-page-tree',
+    accessTokenParser([SCOPE.WRITE.ADMIN.APP], { acceptLegacy: true }),
+    loginRequiredStrictly,
+    adminRequired,
+    addActivity,
+    (_req: CrowiRequest, res: ApiV3Response) => {
+      const isMaintenanceMode = crowi.appService.isMaintenanceMode();
+      if (!isMaintenanceMode) {
+        return res.apiv3Err(
+          new ErrorV3(
+            'GROWI is not maintenance mode. To repair the page tree, please activate the maintenance mode first.',
+            'not_maintenance_mode',
+          ),
+        );
+      }
+
+      // The admin UI disables its button after starting, but that state is
+      // per-browser and resets on reload — reject here so a reloaded page cannot
+      // stack a second collection-wide scan on top of the running one.
+      if (isRepairPageTreeRunning()) {
+        return res.apiv3Err(
+          new ErrorV3(
+            'Page tree repair is already running. Please wait for it to finish; progress is written to the server log.',
+            'repair_already_running',
+          ),
+        );
+      }
+
+      // Walks the whole page collection, so it cannot complete within a request.
+      // Kicked off in the background like v5-schema-migration above; the caller
+      // learns the outcome from the server log, not from this response.
+      repairPageTree(crowi.pageService).catch((err) => {
+        logger.error('Failed to repair the page tree', err);
+      });
+
+      // emit before the response is sent — see rules/activity-recording.md
+      const parameters = {
+        action: SupportedAction.ACTION_ADMIN_PAGE_TREE_REPAIR,
+      };
+      activityEvent.emit('update', res.locals.activity._id, parameters);
+
+      return res.apiv3({ isStarted: true });
     },
   );
 

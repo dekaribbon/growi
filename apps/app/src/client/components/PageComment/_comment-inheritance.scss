@@ -21,9 +21,32 @@
   }
 }
 
+// `UserPicture`'s own size scale has no 30px step (lg 48 / md 24 / sm 18 / xs 14), so the size is
+// set from here; nested inside this block so it outranks the
+// `%user-picture` extend above on specificity rather than on source order.
 %user-picture {
-  width: 1.2em;
-  height: 1.2em;
+  width: 30px;
+  height: 30px;
+}
+
+// Reveals the add-reaction button placed in a comment's header while the includer's comment is
+// hovered, or while the button has keyboard focus. `opacity` rather than `visibility` keeps it in the
+// tab order. Without hover support (touch) nothing is hidden. Include inside the rule of the
+// element whose hover reveals the button; the button's host passes `reaction-add-control` as its className.
+@mixin reveal-reaction-add-control {
+  @media (hover: hover) {
+    .reaction-add-control {
+      opacity: 0;
+
+      &:has(:focus-visible) {
+        opacity: 1;
+      }
+    }
+
+    &:hover .reaction-add-control {
+      opacity: 1;
+    }
+  }
 }
 
 $codemirror-default-height: 300px;
@@ -35,6 +58,13 @@ $codemirror-default-height: 300px;
     backdrop-filter: blur(10px);
     border: 1px solid bs.$gray-200;
   }
+
+  // Date link (`CommentCard`) and history icon (`CommentRevisionLink`) —
+  // both carry `.page-comment-revision`. Kept here so normal and inline
+  // comment modules extend the same value (see research.md on CommentCard).
+  %page-comment-revision {
+    color: bs.$gray-500;
+  }
 }
 
 // // Dark mode color
@@ -43,5 +73,9 @@ $codemirror-default-height: 300px;
     background-color: rgba( bs.$gray-800, 0.3 );
     backdrop-filter: blur(10px);
     border: 1px solid bs.$gray-700;
+  }
+
+  %page-comment-revision {
+    color: bs.$gray-600;
   }
 }

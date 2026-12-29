@@ -1,19 +1,22 @@
 import { SCOPE } from '@growi/core/dist/interfaces';
 import { ErrorV3 } from '@growi/core/dist/models';
+import { serializeUserSecurely } from '@growi/core/dist/models/serializers';
 import { body } from 'express-validator';
 
-import { i18n } from '^/config/next-i18next.config';
+// next-i18next.config.mjs has a single `export default` config object; `i18n` is
+// a property of it, not a named export. Use a default import and read `.i18n`.
+import nextI18nextConfig from '^/config/next-i18next.config.mjs';
 
 import { SupportedAction } from '~/interfaces/activity';
+import { subscribeRuleNames } from '~/interfaces/in-app-notification';
 import { accessTokenParser } from '~/server/middlewares/access-token-parser';
 import loginRequiredFactory from '~/server/middlewares/login-required';
 import loggerFactory from '~/utils/logger';
+import { prisma } from '~/utils/prisma';
 
 import { generateAddActivityMiddleware } from '../../../middlewares/add-activity';
 import { apiV3FormValidator } from '../../../middlewares/apiv3-form-validator';
 import EditorSettings from '../../../models/editor-settings';
-import ExternalAccount from '../../../models/external-account';
-import InAppNotificationSettings from '../../../models/in-app-notification-settings';
 import { deleteAccessTokenHandlersFactory } from './delete-access-token';
 import { deleteAllAccessTokensHandlersFactory } from './delete-all-access-tokens';
 import { generateAccessTokenHandlerFactory } from './generate-access-token';
@@ -21,8 +24,8 @@ import { getAccessTokenHandlerFactory } from './get-access-tokens';
 
 const logger = loggerFactory('growi:routes:apiv3:personal-setting');
 
-const express = require('express');
-const passport = require('passport');
+import express from 'express';
+import passport from 'passport';
 
 const router = express.Router();
 
@@ -72,8 +75,11 @@ const router = express.Router();
  *          accountId:
  *            type: string
  */
-/** @param {import('~/server/crowi').default} crowi Crowi instance */
-module.exports = (crowi) => {
+/**
+ * @param {import('~/server/crowi').default} crowi Crowi instance
+ * @returns {import('express').Router} router
+ */
+export const setup = (crowi) => {
   const loginRequiredStrictly = loginRequiredFactory(crowi);
   const addActivity = generateAddActivityMiddleware(crowi);
 
@@ -95,7 +101,7 @@ module.exports = (crowi) => {
             throw new Error('email is not included in whitelist');
           return true;
         }),
-      body('lang').isString().isIn(i18n.locales),
+      body('lang').isString().isIn(nextI18nextConfig.i18n.locales),
       body('isEmailPublished').isBoolean(),
       body('slackMemberId').optional().isString(),
     ],
@@ -133,8 +139,11 @@ module.exports = (crowi) => {
       body('autoFormatMarkdownTable').optional().isBoolean(),
     ],
     inAppNotificationSettings: [
-      body('defaultSubscribeRules.*.name').isString(),
-      body('defaultSubscribeRules.*.isEnabled').optional().isBoolean(),
+      body('subscribeRules').isArray(),
+      body('subscribeRules.*.name')
+        .isString()
+        .isIn(Object.values(subscribeRuleNames)),
+      body('subscribeRules.*.isEnabled').optional().isBoolean({ strict: true }),
     ],
   };
 
@@ -166,11 +175,10 @@ module.exports = (crowi) => {
       try {
         const user = await User.findUserByUsername(username);
 
-        // return email and apiToken
-        const { email, apiToken } = user;
+        // toObject() drops the email unless it is published; the owner always gets it
+        const { email } = user;
         const currentUser = user.toObject();
         currentUser.email = email;
-        currentUser.apiToken = apiToken;
 
         return res.apiv3({ currentUser });
       } catch (err) {
@@ -285,7 +293,7 @@ module.exports = (crowi) => {
         };
         activityEvent.emit('update', res.locals.activity._id, parameters);
 
-        return res.apiv3({ updatedUser });
+        return res.apiv3({ updatedUser: serializeUserSecurely(updatedUser) });
       } catch (err) {
         logger.error(err);
         return res.apiv3Err('update-personal-settings-failed');
@@ -340,7 +348,7 @@ module.exports = (crowi) => {
         };
         activityEvent.emit('update', res.locals.activity._id, parameters);
 
-        return res.apiv3({ userData });
+        return res.apiv3({ userData: serializeUserSecurely(userData) });
       } catch (err) {
         logger.error(err);
         return res.apiv3Err('update-personal-settings-failed');
@@ -377,7 +385,11 @@ module.exports = (crowi) => {
       const userData = req.user;
 
       try {
-        const externalAccounts = await ExternalAccount.find({ user: userData });
+        const externalAccounts = await prisma.externalaccounts.findMany({
+          where: {
+            userId: userData._id.toString(),
+          },
+        });
         return res.apiv3({ externalAccounts });
       } catch (err) {
         logger.error(err);
@@ -440,13 +452,40 @@ module.exports = (crowi) => {
         };
         activityEvent.emit('update', res.locals.activity._id, parameters);
 
-        return res.apiv3({ userData });
+        return res.apiv3({ userData: serializeUserSecurely(userData) });
       } catch (err) {
         logger.error(err);
         return res.apiv3Err('update-password-failed');
       }
     },
   );
+
+  /**
+   * @swagger
+   *
+   *    /personal-setting/api-token:
+   *      get:
+   *        tags: [GeneralSetting]
+   *        security:
+   *          - cookieAuth: []
+   *        summary: /personal-setting/api-token
+   *        description: Get user api token
+   *        responses:
+   *          200:
+   *            description: user api token
+   *            content:
+   *              application/json:
+   *                schema:
+   *                  properties:
+   *                    apiToken:
+   *                      type: string
+   *                      description: api token (absent when not issued yet)
+   */
+  // No accessTokenParser: like PUT below, a credential is served to a session only.
+  // Read it from req.user, not the DB: only a session's req.user carries apiToken.
+  router.get('/api-token', loginRequiredStrictly, (req, res) => {
+    return res.apiv3({ apiToken: req.user.apiToken });
+  });
 
   /**
    * @swagger
@@ -471,7 +510,6 @@ module.exports = (crowi) => {
    */
   router.put(
     '/api-token',
-    accessTokenParser([SCOPE.WRITE.USER_SETTINGS.API.API_TOKEN]),
     loginRequiredStrictly,
     addActivity,
     async (req, res) => {
@@ -485,7 +523,7 @@ module.exports = (crowi) => {
         };
         activityEvent.emit('update', res.locals.activity._id, parameters);
 
-        return res.apiv3({ userData });
+        return res.apiv3({ userData: serializeUserSecurely(userData) });
       } catch (err) {
         logger.error(err);
         return res.apiv3Err('update-api-token-failed');
@@ -523,6 +561,8 @@ module.exports = (crowi) => {
    *   /personal-setting/access-token:
    *     post:
    *       tags: [GeneralSetting]
+   *       security:
+   *         - cookieAuth: []
    *       operationId: generateccessToken
    *       summary: /personal-setting/access-token
    *       description: Generate access token
@@ -551,11 +591,7 @@ module.exports = (crowi) => {
    *                     items:
    *                      type: string
    */
-  router.post(
-    '/access-token',
-    accessTokenParser([SCOPE.WRITE.USER_SETTINGS.API.ACCESS_TOKEN]),
-    generateAccessTokenHandlerFactory(crowi),
-  );
+  router.post('/access-token', generateAccessTokenHandlerFactory(crowi));
 
   /**
    * @swagger
@@ -641,7 +677,7 @@ module.exports = (crowi) => {
 
       try {
         await passport.authenticate('ldapauth');
-        const associateUser = await ExternalAccount.associate(
+        const associateUser = await prisma.externalaccounts.associate(
           'ldap',
           username,
           user,
@@ -697,15 +733,23 @@ module.exports = (crowi) => {
       const { providerType, accountId } = body;
 
       try {
-        const count = await ExternalAccount.count({ user });
+        const count = await prisma.externalaccounts.count({
+          where: {
+            userId: user._id.toString(),
+          },
+        });
         // make sure password set or this user has two or more ExternalAccounts
         if (user.password == null && count <= 1) {
           return res.apiv3Err('disassociate-ldap-account-failed');
         }
-        const disassociateUser = await ExternalAccount.findOneAndRemove({
-          providerType: { $eq: providerType },
-          accountId: { $eq: accountId },
-          user,
+        const disassociateUser = await prisma.externalaccounts.delete({
+          where: {
+            providerType_accountId: {
+              providerType,
+              accountId,
+            },
+            userId: user.id,
+          },
         });
 
         const parameters = {
@@ -869,20 +913,15 @@ module.exports = (crowi) => {
     validator.inAppNotificationSettings,
     apiV3FormValidator,
     async (req, res) => {
-      const query = { userId: req.user.id };
       const subscribeRules = req.body.subscribeRules;
 
-      if (subscribeRules == null) {
-        return res.apiv3Err('no-rules-found');
-      }
-
-      const options = { upsert: true, new: true, runValidators: true };
       try {
-        const response = await InAppNotificationSettings.findOneAndUpdate(
-          query,
-          { $set: { subscribeRules } },
-          options,
-        );
+        const response =
+          await prisma.inappnotificationsettings.upsertSubscribeRules(
+            req.user.id,
+            // omit unknown properties
+            subscribeRules.map(({ name, isEnabled }) => ({ name, isEnabled })),
+          );
 
         const parameters = {
           action:
@@ -922,9 +961,10 @@ module.exports = (crowi) => {
     accessTokenParser([SCOPE.READ.USER_SETTINGS.IN_APP_NOTIFICATION]),
     loginRequiredStrictly,
     async (req, res) => {
-      const query = { userId: req.user.id };
       try {
-        const response = await InAppNotificationSettings.findOne(query);
+        const response = await prisma.inappnotificationsettings.findFirst({
+          where: { userId: req.user.id },
+        });
         return res.apiv3(response);
       } catch (err) {
         logger.error(err);

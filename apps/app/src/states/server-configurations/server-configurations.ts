@@ -1,3 +1,4 @@
+import type { Lang } from '@growi/core';
 import { atom, useAtomValue } from 'jotai';
 
 import type { SupportedActionType } from '~/interfaces/activity';
@@ -9,9 +10,12 @@ import type { RendererConfig } from '~/interfaces/services/renderer';
 export const aiEnabledAtom = atom<boolean>(false);
 
 /**
- * Atom for limit learnable page count per assistant
+ * Atom for change proposal write feature enabled status
  */
-export const limitLearnablePageCountPerAssistantAtom = atom<number>(0);
+export const changeProposalEnabledAtom = atom<boolean>(false);
+
+export const useChangeProposalEnabled = () =>
+  useAtomValue(changeProposalEnabledAtom);
 
 /**
  * Atom for users homepage deletion enabled status
@@ -169,6 +173,13 @@ export const activityExpirationSecondsAtom = atom<number>(0);
 export const auditLogAvailableActionsAtom = atom<SupportedActionType[]>([]);
 
 /**
+ * Atom for the display name of each language, keyed by Lang.
+ * Hydrated from server-computed data instead of preloading every i18n
+ * namespace for every language into the client bundle.
+ */
+export const langDisplayNamesAtom = atom<Partial<Record<Lang, string>>>({});
+
+/**
  * Atom for renderer config
  */
 export const rendererConfigAtom = atom<RendererConfig>({
@@ -179,6 +190,7 @@ export const rendererConfigAtom = atom<RendererConfig>({
   isIndentSizeForced: false,
   drawioUri: '',
   plantumlUri: '',
+  plantumlHttpMethod: 'get',
   highlightJsStyleBorder: false,
   isEnabledXssPrevention: true,
   sanitizeType: 'Recommended',

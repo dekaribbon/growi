@@ -1,4 +1,9 @@
-import { GroupType, type HasObjectId, type IPage } from '@growi/core';
+import {
+  GroupType,
+  getIdStringForRef,
+  type HasObjectId,
+  type IPage,
+} from '@growi/core';
 import type {
   IPagePopulatedToShowRevision,
   IUserHasId,
@@ -12,14 +17,8 @@ import {
 } from '@growi/core/dist/utils/path-utils';
 import assert from 'assert';
 import type mongoose from 'mongoose';
-import type {
-  AnyObject,
-  Document,
-  HydratedDocument,
-  Model,
-  Types,
-} from 'mongoose';
-import { Schema } from 'mongoose';
+import type { AnyObject, Document, HydratedDocument, Model } from 'mongoose';
+import { Error as MongooseError, Schema, Types } from 'mongoose';
 import mongoosePaginate from 'mongoose-paginate-v2';
 import uniqueValidator from 'mongoose-unique-validator';
 import nodePath from 'path';
@@ -31,11 +30,13 @@ import type {
   IPagePathWithDescendantCount,
 } from '~/interfaces/page';
 import type { ObjectIdLike } from '~/server/interfaces/mongoose-utils';
+import { prisma } from '~/utils/prisma';
 
 import loggerFactory from '../../utils/logger';
 import type Crowi from '../crowi';
 import { collectAncestorPaths } from '../util/collect-ancestor-paths';
 import { getOrCreateModel } from '../util/mongoose-utils';
+import { PageGrantConflictError, RevisionConflictError } from './errors';
 import {
   extractToAncestorsPaths,
   getPageSchema,
@@ -56,9 +57,6 @@ const GRANT_RESTRICTED = 2;
 const GRANT_SPECIFIED = 3; // DEPRECATED
 const GRANT_OWNER = 4;
 const GRANT_USER_GROUP = 5;
-const WRITE_GRANT_PUBLIC = 1;
-const WRITE_GRANT_OWNER = 2;
-const WRITE_GRANT_USER_GROUP = 4;
 const PAGE_GRANT_ERROR = 1;
 const STATUS_PUBLISHED = 'published';
 const STATUS_DELETED = 'deleted';
@@ -70,6 +68,12 @@ export interface PageDocument extends IPage, Document<Types.ObjectId> {
   populateDataToShowRevision(
     shouldExcludeBody?: boolean,
   ): Promise<IPagePopulatedToShowRevision & PageDocument>;
+  publish(): void;
+  unpublish(): void;
+  // Declared explicitly despite the index signature above: omitting
+  // wipExpirationSeconds would otherwise compile and store `new Date(NaN)`,
+  // surfacing only as a save-time CastError.
+  makeWip(disableTtl: boolean, wipExpirationSeconds: number): void;
 }
 
 type TargetAndAncestorsResult = {
@@ -133,6 +137,8 @@ export interface PageModel extends Model<PageDocument> {
     userGroups?,
     includeEmpty?: boolean,
     includeAnyoneWithTheLink?: boolean,
+    showPagesRestrictedByOwner?: boolean,
+    showPagesRestrictedByGroup?: boolean,
   ): Promise<HydratedDocument<PageDocument>[]>;
   findByPath(
     path: string,
@@ -185,7 +191,11 @@ export interface PageModel extends Model<PageDocument> {
     path: string,
   ): Promise<HydratedDocument<PageDocument> | null>;
   removeLeafEmptyPagesRecursively(pageId: ObjectIdLike): Promise<void>;
-  findTemplate(path: string): Promise<{
+  findTemplate(
+    path: string,
+    user: IUserHasId | null | undefined,
+    userGroups?: ObjectIdLike[] | null,
+  ): Promise<{
     templateBody?: string;
     templateTags?: string[];
   }>;
@@ -201,9 +211,6 @@ export interface PageModel extends Model<PageDocument> {
   GRANT_SPECIFIED;
   GRANT_OWNER;
   GRANT_USER_GROUP;
-  WRITE_GRANT_PUBLIC;
-  WRITE_GRANT_OWNER;
-  WRITE_GRANT_USER_GROUP;
   PAGE_GRANT_ERROR;
   STATUS_PUBLISHED;
   STATUS_DELETED;
@@ -257,36 +264,6 @@ const schema = new Schema<PageDocument, PageModel>(
       default: [],
       required: true,
     },
-    writeGrant: { type: Number, default: WRITE_GRANT_PUBLIC, index: true },
-    writeGrantedUsers: [{ type: Schema.Types.ObjectId, ref: 'User' }],
-    writeGrantedGroups: {
-      type: [
-        {
-          type: {
-            type: String,
-            enum: Object.values(GroupType),
-            required: true,
-            default: 'UserGroup',
-          },
-          item: {
-            type: Schema.Types.ObjectId,
-            refPath: 'writeGrantedGroups.type',
-            required: true,
-            index: true,
-          },
-        },
-      ],
-      validate: [
-        (arr) => {
-          if (arr == null) return true;
-          const uniqueItemValues = new Set(arr.map((e) => e.item));
-          return arr.length === uniqueItemValues.size;
-        },
-        'writeGrantedGroups contains non unique item',
-      ],
-      default: [],
-      required: true,
-    },
     creator: { type: Schema.Types.ObjectId, ref: 'User', index: true },
     lastUpdateUser: { type: Schema.Types.ObjectId, ref: 'User' },
     liker: [{ type: Schema.Types.ObjectId, ref: 'User' }],
@@ -294,7 +271,7 @@ const schema = new Schema<PageDocument, PageModel>(
     commentCount: { type: Number, default: 0 },
     expandContentWidth: { type: Boolean },
     wip: { type: Boolean },
-    ttlTimestamp: { type: Date },
+    wipExpiredAt: { type: Date },
     updatedAt: { type: Date, default: Date.now }, // Do not use timetamps for updatedAt because it breaks 'updateMetadata: false' option
     deleteUser: { type: Schema.Types.ObjectId, ref: 'User' },
     deletedAt: { type: Date },
@@ -308,6 +285,13 @@ const schema = new Schema<PageDocument, PageModel>(
 // indexes
 schema.index({ createdAt: 1 });
 schema.index({ updatedAt: 1 });
+// sparse: only WIP pages awaiting expiry carry this field, so the index stays
+// proportional to them rather than to the whole collection. Safe for the only
+// query that uses it (`wipExpiredAt: { $lte: <Date> }`): a missing or null value
+// never satisfies a Date range comparison, so nothing the index omits is a hit.
+// Keep in sync with the createIndex options in the wipExpiredAt migration —
+// mismatched options on the same index name fail with IndexOptionsConflict.
+schema.index({ wipExpiredAt: 1 }, { sparse: true });
 // apply plugins
 schema.plugin(mongoosePaginate);
 schema.plugin(uniqueValidator);
@@ -847,6 +831,8 @@ schema.statics.findByIdsAndViewer = async function (
   userGroups?,
   includeEmpty?: boolean,
   includeAnyoneWithTheLink?: boolean,
+  showPagesRestrictedByOwner?: boolean,
+  showPagesRestrictedByGroup?: boolean,
 ): Promise<PageDocument[]> {
   const baseQuery = this.find({ _id: { $in: pageIds } });
   const queryBuilder = new PageQueryBuilder(baseQuery, includeEmpty);
@@ -855,6 +841,8 @@ schema.statics.findByIdsAndViewer = async function (
     user,
     userGroups,
     includeAnyoneWithTheLink,
+    showPagesRestrictedByOwner,
+    showPagesRestrictedByGroup,
   );
 
   return queryBuilder.query.exec();
@@ -1098,15 +1086,137 @@ schema.statics.findParentByPath = async function (
 /*
  * Utils from obsolete-page.js
  */
-export async function pushRevision(pageData, newRevision, user) {
-  await newRevision.save();
+type PageGrantFields = Pick<IPage, 'grant' | 'grantedGroups' | 'grantedUsers'>;
 
-  pageData.revision = newRevision;
+/** What must still hold in the stored page for a conditional save to write. */
+export interface PageSaveConditions {
+  /** The latest revision the writer read. */
+  readonly expectedRevisionId?: ObjectIdLike;
+  /** The grant the writer read before changing it. */
+  readonly expectedGrant?: PageGrantFields;
+}
+
+// The grant arrays are compared by size and ids, because each stored
+// grantedGroups entry carries an _id of its own. `$where` is applied as-is,
+// so the ids need the stored type (ObjectId). A page stored without a grant
+// is loaded as public (the schema default), so the two compare as equal.
+const sameGrantFilter = (grant: PageGrantFields): AnyObject => {
+  const userIds = (grant.grantedUsers ?? []).map(
+    (user) => new Types.ObjectId(getIdStringForRef(user)),
+  );
+  const groupIds = (grant.grantedGroups ?? []).map(
+    (group) => new Types.ObjectId(getIdStringForRef(group.item)),
+  );
+  return {
+    grant:
+      grant.grant == null || grant.grant === GRANT_PUBLIC
+        ? { $in: [GRANT_PUBLIC, null] }
+        : grant.grant,
+    ...(userIds.length === 0
+      ? { 'grantedUsers.0': { $exists: false } }
+      : { grantedUsers: { $size: userIds.length, $all: userIds } }),
+    ...(groupIds.length === 0
+      ? { 'grantedGroups.0': { $exists: false } }
+      : {
+          grantedGroups: { $size: groupIds.length },
+          'grantedGroups.item': { $all: groupIds },
+        }),
+  };
+};
+
+const saveConditionsFilter = ({
+  expectedRevisionId,
+  expectedGrant,
+}: PageSaveConditions): AnyObject => ({
+  ...(expectedRevisionId == null
+    ? {}
+    : { revision: new Types.ObjectId(expectedRevisionId.toString()) }),
+  ...(expectedGrant == null ? {} : sameGrantFilter(expectedGrant)),
+});
+
+// Tells a save that matched nothing because a condition no longer holds
+// apart from one that failed for another reason.
+async function throwIfConditionBroken(
+  pageData: HydratedDocument<PageDocument>,
+  { expectedRevisionId, expectedGrant }: PageSaveConditions,
+): Promise<void> {
+  const Page = pageData.$model<Model<PageDocument>>('Page');
+  const pageId = pageData._id.toString();
+  if (
+    expectedRevisionId != null &&
+    (await Page.exists({
+      _id: pageData._id,
+      ...saveConditionsFilter({ expectedRevisionId }),
+    })) == null
+  ) {
+    throw new RevisionConflictError(pageId, expectedRevisionId.toString());
+  }
+  if (
+    expectedGrant != null &&
+    (await Page.exists({
+      _id: pageData._id,
+      ...saveConditionsFilter({ expectedGrant }),
+    })) == null
+  ) {
+    throw new PageGrantConflictError(pageId);
+  }
+}
+
+/**
+ * Saves the page's pending field changes only while the stored page still
+ * meets the conditions. Throws RevisionConflictError or
+ * PageGrantConflictError, writing nothing, when one no longer holds.
+ */
+export async function savePageIfUnchanged(
+  pageData: HydratedDocument<PageDocument>,
+  conditions: PageSaveConditions = {},
+): Promise<HydratedDocument<PageDocument>> {
+  pageData.$where = saveConditionsFilter(conditions);
+  try {
+    return await pageData.save();
+  } catch (err) {
+    if (
+      err instanceof MongooseError.DocumentNotFoundError ||
+      err instanceof MongooseError.VersionError
+    ) {
+      await throwIfConditionBroken(pageData, conditions);
+    }
+    throw err;
+  } finally {
+    pageData.$where = {};
+  }
+}
+
+/**
+ * Resolves with the stored page; its `revision` is the new revision's id,
+ * left unpopulated.
+ */
+export async function pushRevision(
+  pageData: HydratedDocument<PageDocument>,
+  newRevisionData,
+  user,
+  conditions?: PageSaveConditions,
+): Promise<HydratedDocument<PageDocument>> {
+  const newRevision = await prisma.revisions.create({ data: newRevisionData });
+
+  pageData.revision = newRevision._id;
   pageData.latestRevisionBodyLength = newRevision.body.length;
   pageData.lastUpdateUser = user?._id ?? user;
-  pageData.updatedAt = Date.now();
+  pageData.updatedAt = new Date();
 
-  return pageData.save();
+  // One save writes the revision together with any pending field changes
+  // (grant, wip, ...).
+  try {
+    return await savePageIfUnchanged(pageData, conditions);
+  } catch (err) {
+    if (
+      err instanceof RevisionConflictError ||
+      err instanceof PageGrantConflictError
+    ) {
+      await prisma.revisions.delete({ where: { id: newRevision.id } });
+    }
+    throw err;
+  }
 }
 
 /**
@@ -1524,19 +1634,22 @@ schema.methods.calculateAndUpdateLatestRevisionBodyLength = async function (
 
 schema.methods.publish = function () {
   this.wip = undefined;
-  this.ttlTimestamp = undefined;
+  this.wipExpiredAt = undefined;
 };
 
 schema.methods.unpublish = function () {
   this.wip = true;
-  this.ttlTimestamp = undefined;
+  this.wipExpiredAt = undefined;
 };
 
-schema.methods.makeWip = function (disableTtl: boolean) {
+schema.methods.makeWip = function (
+  disableTtl: boolean,
+  wipExpirationSeconds: number,
+) {
   this.wip = true;
 
   if (!disableTtl) {
-    this.ttlTimestamp = new Date();
+    this.wipExpiredAt = new Date(Date.now() + wipExpirationSeconds * 1000);
   }
 };
 

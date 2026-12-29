@@ -6,7 +6,7 @@ user-invocable: false
 
 # App Commands (apps/app)
 
-Commands specific to the main GROWI application. For global commands (turbo, pnpm), see the global `tech-stack` skill.
+Commands specific to the main GROWI application. For global commands (turbo, pnpm), see the root `AGENTS.md`.
 
 ## Quality Check Commands
 
@@ -97,6 +97,14 @@ pnpm run openapi:build:generate-operation-ids
 
 Generated specs output to `tmp/openapi-spec-apiv3.json`.
 
+The apiv3 spec has consumers outside this repository: growi-docs runs
+`bin/openapi/generate-spec-apiv3.sh` and publishes the result to docs.growi.org, and
+`@growi/sdk-typescript` generates its client from that spec, naming each function after
+the `operationId`. Changing an `operationId` therefore renames an SDK function, and a
+change here reaches SDK users only after the docs site is redeployed and the SDK is
+regenerated and released. The script ends with `bin/openapi/assert-operation-ids.ts`,
+which fails it when any operation has no `operationId`.
+
 ## Style Pre-build (Vite)
 
 ```bash
@@ -176,6 +184,19 @@ pnpm run launch-dev:ci
 pnpm run server:ci
 ```
 
+## E2E (Playwright)
+
+To run one spec locally, start `pnpm run dev` first, then from `apps/app` run
+`pnpm playwright test --project=chromium <spec-substring>`. `playwright.config.ts` sets
+`reuseExistingServer: !process.env.CI`, so outside CI it uses the server already on
+:3000 instead of starting `pnpm run server`, which needs a production build. The
+`chromium` project depends on the `setup`, `auth`, and `users` projects; `auth.setup.ts`
+logs in as the admin account (`playwright/utils/login.ts`). Reusing the dev server means
+the run writes to the development database (the `users` setup invites test users).
+
+`page.route()` does not intercept `page.request`. That makes `page.request` useful for
+setting up or reading back server state while a browser request is being blocked.
+
 ## Environment Variables
 
 Development uses `dotenv-flow`:
@@ -210,7 +231,7 @@ dotenv-flow load order (first definition wins):
 3. `.env.development` ← committed defaults
 4. `.env`
 
-> **Note:** nodemon watches `*.*` but does **not** reliably pick up dotfile changes (files starting with `.`). After editing `.env.development.local`, kill the ts-node process manually so nodemon restarts it with the new env:
+> **Note:** nodemon watches `*.*` but does **not** reliably pick up dotfile changes (files starting with `.`). After editing `.env.development.local`, kill the server process manually so nodemon restarts it with the new env:
 > ```bash
 > kill $(ss -tlnp | grep ':3000' | grep -o 'pid=[0-9]*' | cut -d= -f2)
 > ```
@@ -278,8 +299,32 @@ main().catch(console.error);
 **Step 6 — Stop the server**
 
 ```bash
-kill $(pgrep -f "nodemon|src/server/app.ts") 2>/dev/null
+# PID of the process listening on :3000, then its ancestors (nodemon, pnpm, turbo)
+ss -tlnp 'sport = :3000'
+ps -o pid,ppid,cmd -p <pid>     # repeat with the PPID to walk up to nodemon / turbo
+kill <nodemon-or-turbo-pid>     # stop the parent first, then the listener if it is still there
+ss -tlnp 'sport = :3000'       # confirm nothing listens any more
 ```
+
+Stop the parent you started (`turbo run dev` / nodemon), not only the listener: nodemon
+restarts the server on the next file change, and a leftover server on :3000 makes a later
+smoke look as if it passed. Find processes by the port, as above. A `pgrep -f` /
+`pkill -f` pattern also matches the shell that runs the command, because the pattern is
+part of that shell's command line, so it can kill your own command. Check that the
+listener is the server you started before you kill it.
+
+### Calling apiv3 directly
+
+The apiv3 routers are mounted at `/_api/v3` (`src/server/routes/index.js`), so call
+`http://localhost:3000/_api/v3/...` with curl. To authenticate without a browser, insert
+an `accesstokens` document for a user with `tokenHash` set to the SHA-256 hex digest of
+a random token, plus `expiredAt` and `scopes`, send the raw token as
+`Authorization: Bearer <token>`, and delete the document afterwards. `scopes` must hold
+the expanded form that `extractScopes()` (`src/server/util/scope-utils.ts`) returns for
+the scope the route requires: no wildcards, and a write scope together with its read
+scope. Routes built with
+`loginRequiredFactory(crowi, true)`, such as `GET /_api/v3/page`, also answer
+anonymously for public pages when guest access is allowed.
 
 ### What counts as a passing smoke test
 
@@ -287,7 +332,98 @@ kill $(pgrep -f "nodemon|src/server/app.ts") 2>/dev/null
 - Feature-flag–gated endpoints return the correct status code for each flag state (404 when disabled, 503 with the right message when bootstrap incomplete, 403 for read-only enforcement)
 - No unhandled exception in server startup logs
 
+## Authorization Regression Check
+
+Three capture tools freeze the apiv3 authorization surface so a refactor can be proven not
+to have moved it. Run them when a change touches middleware order, route registration, the
+auth chain, or after a large merge — a dropped guard is invisible to build, lint and unit
+tests. Baselines are committed under `tools/authz-matrix/baselines/`.
+
+```bash
+cd apps/app                        # requires MongoDB (devcontainer) and a free port 3000
+pnpm run authz:capture-routes      # structural: (method, path, middlewareNames[]) per apiv3 leaf
+pnpm run authz:capture-matrix      # black-box: HTTP status per endpoint × 4 personas
+pnpm run authz:capture-ws          # WebSocket: /yjs + socket.io, 3 session cases each
+```
+
+Each writes to its default baseline path under `tools/authz-matrix/baselines/`; pass
+`-- --out=<path>` to write elsewhere (`authz:capture-matrix` also takes `-- --in=<path>`
+for the structural snapshot it derives its endpoint list from).
+
+**How to use it**: capture on the base commit, apply your change, re-capture, and
+`git diff` the baseline files. **Any difference inside the `entries` / `matrix` arrays is
+a potential authorization change and must be explained**; the envelope metadata
+(`capturedAt`, `git`, `node`) changes on every run and is not signal. Adding
+`-- --verify-determinism` re-runs a capture twice and asserts the output is stable — do
+that before trusting a diff.
+
+Properties worth knowing:
+
+- The structural walker **fails** if any middleware layer is anonymous, because an unnamed
+  handler makes every slot look identical and destroys the diff. Fix the source (name the
+  function the middleware factory returns); do not weaken the tool. The terminal
+  route-body slot is exempt (~260 inline arrow handlers are pinned to their (path, method)
+  slot), so "no anonymous" means no anonymous **chain middleware** slot.
+- The black-box matrix records the observed status code, not business-logic validity — a
+  400 from a missing request body after the auth gate passed is fine and deterministic.
+- Persona injection is mounted where `passport.session()` sits, so the matrix exercises the
+  route-level chain (`accessTokenParser` → `loginRequired` → `adminRequired` → handler) but
+  **not** passport's own cookie parsing. Cover that with E2E.
+- WebSocket endpoints never appear in `app._router.stack`, which is why the third tool
+  exists: the structural snapshot structurally cannot see `/yjs/<pageId>` or the socket.io
+  namespace middleware.
+
+## External Plugin Install Smoke
+
+GROWI installs third-party plugins as **prebuilt assets** (download → validate the
+`growiPlugin` directive → serve `dist/` statically, or scan templates server-side). None of
+that path runs during `build`, `server:ci`, or the usual E2E, so it must be smoke-tested by
+hand whenever a change touches the plugin install route factory, `/static/plugins` serving,
+the `_document` script/stylesheet injection, the Vite manifest reader, or the published
+`@growi/pluginkit` format.
+
+Reference plugins — one per type, and the two manifest formats the reader supports:
+
+| Type | Repository (`growilabs/…`) | Manifest |
+|---|---|---|
+| script | `growi-plugin-datatables` | Vite 4 (`dist/manifest.json`) |
+| theme | `growi-plugin-theme-vivid-internet` | Vite 5 (`dist/.vite/manifest.json`) |
+| template | `growi-plugin-templates-for-marketing` | — (scanned server-side) |
+
+Procedure: boot the production artifact, issue an admin access token with
+`read:admin:plugin` / `write:admin:plugin`, then `POST /_api/v3/plugins` with
+`{ pluginInstallerForm: { url, ghBranch: 'main' } }` for each. It passes when:
+
+1. `GET /_api/v3/plugins` is 200 with a token and 403 without one (the route factory and its
+   auth chain are alive in the production output).
+2. `growiplugins` documents are created with the right `meta.types`; the theme grows
+   `themes[]` metadata and the template grows `templateSummaries[]`.
+3. `retrieveAllPluginResourceEntries()` returns the script's JS/CSS entries and the SSR HTML
+   of a real page contains the matching `<script type="module">` / `<link rel="stylesheet">`.
+4. Those asset URLs return HTTP 200 from `/static/plugins/…` with the right content type.
+
+Clean up afterwards: delete the smoke access token, and the `growiplugins` documents plus
+`tmp/plugins/growilabs/*` if you do not want the installs to persist.
+
 ## Troubleshooting
+
+### Boot Crash Diagnosis
+
+- **pino swallows the last log line.** The async transport can lose a `logger.error(err)`
+  written immediately before `process.exit(1)`, so a boot crash exits silently. Temporarily
+  add `console.error(err)` to the `main()` catch in `src/server/app.ts` to see the stack.
+- **nodemon keeps running after "app crashed"** and restarts on the next file edit, so a
+  stale dev server can answer 200 on :3000 and fake a passing smoke. Confirm the port is
+  free before starting, and attribute every response to the process you actually launched.
+
+### Many test files fail in a fresh checkout
+
+When `pnpm run test` fails whole files at collection time rather than individual tests,
+gitignored generated files are usually missing:
+
+- `Cannot find module './bulk-export.generated'` → `pnpm run pre:styles-bulk-export`
+- `vault-manager dist not found` (the `app-integration-vault` project) →
+  `turbo run build --filter @growi/vault-manager`
 
 ### Migration Issues
 

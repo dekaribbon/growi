@@ -1,7 +1,9 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { Readable, Transform } from 'node:stream';
+import { finished, pipeline } from 'node:stream/promises';
 import archiver from 'archiver';
-import fs from 'fs';
-import path from 'path';
-import { Readable, Transform } from 'stream';
+import mongoose from 'mongoose';
 
 import { toArrayIfNot } from '~/utils/array-utils';
 import { getGrowiVersion } from '~/utils/growi-version';
@@ -11,14 +13,12 @@ import type CollectionProgress from '../models/vo/collection-progress';
 import CollectionProgressingStatus from '../models/vo/collection-progressing-status';
 import type AppService from './app';
 import { configManager } from './config-manager';
+import { ExportAlreadyRunningError } from './export-already-running-error';
 import type { GrowiBridgeService } from './growi-bridge';
 import { growiInfoService } from './growi-info';
 import type { ZipFileStat } from './interfaces/export';
 
 const logger = loggerFactory('growi:services:ExportService');
-const { pipeline, finished } = require('stream/promises');
-
-const mongoose = require('mongoose');
 
 class ExportProgressingStatus extends CollectionProgressingStatus {
   async init() {
@@ -210,7 +210,10 @@ class ExportService {
     const collection = mongoose.connection.collection(collectionName);
 
     const nativeCursor = collection.find();
-    const readStream = nativeCursor.stream({ transform: JSON.stringify });
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const readStream = nativeCursor.stream({
+      transform: JSON.stringify as any,
+    });
 
     // get TransformStream
     const transformStream = this.generateTransformStream();
@@ -278,20 +281,16 @@ class ExportService {
 
   async export(collections: string[]): Promise<ZipFileStat | null> {
     if (this.currentProgressingStatus != null) {
-      throw new Error('There is an exporting process running.');
+      throw new ExportAlreadyRunningError();
     }
 
     this.currentProgressingStatus = new ExportProgressingStatus(collections);
-    await this.currentProgressingStatus.init();
-
-    let zipFileStat: ZipFileStat | null;
     try {
-      zipFileStat = await this.exportCollectionsToZippedJson(collections);
+      await this.currentProgressingStatus.init();
+      return await this.exportCollectionsToZippedJson(collections);
     } finally {
       this.currentProgressingStatus = null;
     }
-
-    return zipFileStat;
   }
 
   /**

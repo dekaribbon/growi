@@ -1,0 +1,5 @@
+@use '@growi/core-styles/scss/helpers/selection-bubble' as *;
+
+.selection-action-button {
+  @include selection-bubble-button;
+}
